@@ -1,11 +1,39 @@
 !macro customInstall
+  Push $R0
+  Push $R1
+  Push $R2
+  Push $R3
+  Push $R9
+
   # Verificar se OpenVPN já está instalado
-  IfFileExists "$PROGRAMFILES64\OpenVPN\bin\openvpn.exe" OpenVPNAlreadyInstalled 0
-  IfFileExists "$PROGRAMFILES\OpenVPN\bin\openvpn.exe" OpenVPNAlreadyInstalled 0
+  StrCpy $R9 "$PROGRAMFILES64\OpenVPN\bin\openvpn.exe"
+  IfFileExists "$R9" CheckOpenVPNVersion 0
+  StrCpy $R9 "$PROGRAMFILES\OpenVPN\bin\openvpn.exe"
+  IfFileExists "$R9" CheckOpenVPNVersion 0
 
   # OpenVPN não encontrado - extrair MSI embutido no próprio instalador
   # Isso garante que o arquivo faça parte do EXE final do NSIS.
   Goto InstallOpenVPN
+
+  # 0.2.0: OpenVPN existente abaixo de 2.6 (ex.: 2.5.0) é atualizado com o MSI embutido.
+  # Antes qualquer versão instalada era mantida, e o 2.5.0 falhava com block-outside-dns.
+  CheckOpenVPNVersion:
+    ClearErrors
+    GetDLLVersion "$R9" $R0 $R1
+    IfErrors OpenVPNAlreadyInstalled 0
+    IntOp $R2 $R0 >> 16
+    IntOp $R2 $R2 & 0xFFFF
+    IntOp $R3 $R0 & 0xFFFF
+    DetailPrint "OpenVPN existente: $R2.$R3 ($R9)"
+    ${If} $R2 > 2
+      Goto OpenVPNAlreadyInstalled
+    ${EndIf}
+    ${If} $R2 = 2
+    ${AndIf} $R3 >= 6
+      Goto OpenVPNAlreadyInstalled
+    ${EndIf}
+    DetailPrint "OpenVPN $R2.$R3 desatualizado (minimo 2.6) - atualizando com MSI embutido."
+    Goto InstallOpenVPN
 
   InstallOpenVPN:
     SetOutPath "$TEMP"
@@ -73,4 +101,9 @@
     DetailPrint "OpenVPN já está instalado — ignorando instalação."
 
   OpenVPNDone:
+  Pop $R9
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Pop $R0
 !macroend
