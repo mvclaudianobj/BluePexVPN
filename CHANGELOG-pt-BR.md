@@ -7,6 +7,42 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/lang/pt-BR
 
 ---
 
+## [0.2.0-alpha] - alpha
+
+Baseada no estado publicado da 0.1.9 (`2990aec`).
+
+### 🪟 Windows
+
+- `block-outside-dns` não é mais gravado no `.ovpn`; versões anteriores gravavam a diretiva e, sem privilégio de administrador, o OpenVPN encerrava com `Blocking DNS failed! / Exiting due to fatal error`. A linha é removida dos perfis existentes e a opção só é passada por linha de comando quando o app roda elevado
+- Diagnóstico do ambiente a cada conexão: versão do OpenVPN e elevação registradas no log, com aviso ao usuário quando o OpenVPN é anterior a 2.6 ou o app está sem administrador
+- Instalador atualiza o OpenVPN existente com o MSI embutido quando a versão instalada é anterior a 2.6 (antes qualquer versão instalada era mantida)
+- Verificação de PID vivo independente do idioma do Windows (em pt-BR todo PID era considerado vivo)
+- Desconexão usa `taskkill` em vez de `pkexec`/`sudo`
+- "Logs da Conexão" lê do diretório real de logs (`%APPDATA%\bluepex-vpn\logs`)
+
+### 🔵 Azure / Entra ID
+
+- Conexão usa o `.ovpn` do perfil Azure selecionado, não o caminho global do `config.json`
+- Renovação do `short_id` obtém token novo via MSAL silencioso (o token original expira em ~1h)
+- Arquivo de credenciais movido de `/tmp/openvpn_auth.txt` para o diretório do usuário, criado com permissão `0600`
+- Reconexão automática Azure funcional (antes emitia um evento sem listener e nada acontecia)
+- Detecção de conexão estabelecida não aceita mais o padrão genérico `Connected`
+
+### 🩺 Health-check do túnel
+
+- Regex do gateway corrigido (`/vias+([d.]+)/` → `/via\s+(...)/`)
+- Gateway da VPN passa a ser o teste decisivo: não há mais falso "túnel caiu" em VPN split-tunnel
+- Queda declarada somente após 3 falhas consecutivas e sem execuções sobrepostas
+- Ao declarar queda, o processo OpenVPN é encerrado (antes ficava rodando e bloqueava nova conexão)
+- Intervalos mínimos: verificação 15s, renovação de chave 5 min
+
+### 🔁 Reconexão / Kill Switch
+
+- Contador de tentativas zera após reconexão bem-sucedida
+- Kill switch é removido (com `await`) antes de iniciar o OpenVPN, evitando bloquear o próprio handshake
+
+---
+
 ## [0.1.8] - beta
 
 ### 📂 Importação de Perfis `.ovpn`
