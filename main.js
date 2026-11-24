@@ -917,7 +917,8 @@ function scheduleReconnect(profileId, profileType) {
       mainWindow.webContents.send('vpn-reconnect-attempt', { profileId, attempt: AUTO_RECONNECT.retryCount });
     }
     // Dispara reconexão via IPC interno
-    ipcMain.emit('internal-reconnect', profileId, profileType);
+    AUTO_RECONNECT.retryTimer = null;
+    runAutoReconnect(profileId, profileType);
   }, delay);
 }
 
@@ -933,7 +934,145 @@ function cancelReconnect() {
 
 // Caminhos dos arquivos
 const cachePath = path.join(os.tmpdir(), 'electron_token_cache.json');
-const authPath = path.join(os.tmpdir(), 'openvpn_auth.txt');
+// 0.2.0: arquivo de credenciais Azure no diretório do usuário (não em /tmp compartilhado),
+// sempre com permissão restrita.
+const authPath = path.join(USER_DATA_DIR, 'openvpn_auth_azure.txt');
+
+function writeSecretFile(filePath, content) {
+  // Remove antes de escrever: `mode` só vale na criação do arquivo e não seguimos symlinks antigos.
+  try { fs.unlinkSync(filePath); } catch (_) {}
+  fs.writeFileSync(filePath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(filePath, 0o600); } catch (_) {}
+  }
+}
+
+// ============ WINDOWS: ELEVAÇÃO, DNS E VERSÃO DO OPENVPN ============
+
+const MIN_WINDOWS_OPENVPN_VERSION = [2, 6, 0];
+let windowsElevatedCache = null;
+
+function isWindowsElevated() {
+  if (process.platform !== 'win32') return false;
+  if (windowsElevatedCache !== null) return windowsElevatedCache;
+  try {
+    // `net session` só funciona com token de administrador; independe do idioma do Windows.
+    execSync('net session', { stdio: 'ignore', windowsHide: true, timeout: 5000 });
+    windowsElevatedCache = true;
+  } catch (_) {
+    windowsElevatedCache = false;
+  }
+  return windowsElevatedCache;
+}
+
+function findWindowsOpenVpnPath() {
+  const pf64 = process.env['ProgramFiles'] || 'C:\\Program Files';
+  const pf32 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const candidates = [
+    `${pf64}\\OpenVPN\\bin\\openvpn.exe`,
+    `${pf32}\\OpenVPN\\bin\\openvpn.exe`,
+    `${pf64}\\OpenVPN Connect\\openvpn.exe`,
+    `${pf32}\\OpenVPN Connect\\openvpn.exe`,
+    'C:\\Program Files\\OpenVPN\\bin\\openvpn.exe',
+    'C:\\Program Files (x86)\\OpenVPN\\bin\\openvpn.exe'
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return { path: candidate, candidates };
+  }
+  try {
+    const result = execSync('where openvpn.exe 2>nul', { encoding: 'utf8', windowsHide: true });
+    const found = result.trim().split(/\r?\n/)[0].trim();
+    if (found) return { path: found, candidates };
+  } catch (_) {}
+  return { path: null, candidates };
+}
+
+function getOpenVpnVersion(openvpnPath) {
+  let output = '';
+  try {
+    output = execFileSync(openvpnPath, ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+  } catch (error) {
+    // `openvpn --version` sai com código 1 em várias builds; a saída continua válida.
+    output = `${error.stdout || ''}${error.stderr || ''}`;
+  }
+  const match = String(output).match(/OpenVPN\s+(\d+)\.(\d+)\.(\d+)/i);
+  if (!match) return null;
+  return { text: `${match[1]}.${match[2]}.${match[3]}`, parts: match.slice(1, 4).map(Number) };
+}
+
+function isVersionBelow(parts, minimum) {
+  for (let i = 0; i < minimum.length; i++) {
+    if ((parts[i] || 0) < minimum[i]) return true;
+    if ((parts[i] || 0) > minimum[i]) return false;
+  }
+  return false;
+}
+
+// Registra versão/elevação do OpenVPN no Windows e avisa o usuário sobre ambientes problemáticos.
+function checkWindowsOpenVpnEnvironment(openvpnPath, connectionId) {
+  if (process.platform !== 'win32' || !openvpnPath) return;
+  const version = getOpenVpnVersion(openvpnPath);
+  const elevated = isWindowsElevated();
+  const outdated = !!(version && isVersionBelow(version.parts, MIN_WINDOWS_OPENVPN_VERSION));
+  logger.log('CONNECTION', 'WINDOWS_OPENVPN_ENVIRONMENT', {
+    connectionId,
+    openvpnPath,
+    version: version?.text || 'unknown',
+    elevated,
+    outdated
+  }, outdated || !elevated ? 'WARN' : 'INFO');
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (outdated) {
+    mainWindow.webContents.send('vpn-log', `⚠️ OpenVPN ${version.text} instalado está desatualizado (mínimo recomendado ${MIN_WINDOWS_OPENVPN_VERSION.join('.')}). Reinstale o BluePex VPN ou atualize o OpenVPN.\n`);
+  }
+  if (!elevated) {
+    mainWindow.webContents.send('vpn-log', '⚠️ BluePex VPN sem privilégio de administrador: bloqueio de DNS externo desativado e o OpenVPN pode não conseguir ajustar rotas/MTU.\n');
+  }
+}
+
+// Versões <= 0.1.9 gravavam `block-outside-dns` no .ovpn. Sem administrador essa diretiva é fatal
+// ("Blocking DNS failed! / Exiting due to fatal error"). Agora ela é removida do arquivo e só é
+// passada por linha de comando quando o processo tem privilégio para aplicá-la.
+function applyWindowsBlockOutsideDns(configFilePath, openvpnArgs, connectionId) {
+  if (process.platform !== 'win32') return;
+  try {
+    const content = fs.readFileSync(configFilePath, 'utf-8');
+    if (/^\s*block-outside-dns\b/im.test(content)) {
+      const cleaned = content
+        .split(/\r?\n/)
+        .filter((line) => !/^\s*block-outside-dns\b/i.test(line))
+        .join('\n');
+      fs.writeFileSync(configFilePath, cleaned, 'utf-8');
+      logger.log('CONNECTION', 'BLOCK_OUTSIDE_DNS_REMOVED_FROM_FILE', { connectionId, configFilePath });
+    }
+  } catch (error) {
+    logger.log('CONNECTION', 'BLOCK_OUTSIDE_DNS_CLEANUP_WARN', { connectionId, configFilePath, error: error.message }, 'WARN');
+  }
+
+  if (isWindowsElevated()) {
+    openvpnArgs.push('--block-outside-dns');
+  } else {
+    openvpnArgs.push('--pull-filter', 'ignore', 'block-outside-dns');
+    logger.log('CONNECTION', 'BLOCK_OUTSIDE_DNS_SKIPPED_NOT_ELEVATED', { connectionId }, 'WARN');
+  }
+}
+
+// Mata um PID específico no Windows sem depender de pkexec/sudo.
+function windowsKillPid(pid, force = false) {
+  return new Promise((resolve) => {
+    const args = ['/PID', String(Number(pid)), '/T'];
+    if (force) args.push('/F');
+    execFile('taskkill', args, { windowsHide: true }, (error, stdout, stderr) => {
+      resolve({
+        ok: !error,
+        method: 'taskkill',
+        error: error ? error.message : null,
+        stdout: (stdout || '').trim(),
+        stderr: (stderr || '').trim()
+      });
+    });
+  });
+}
 
 function writeTokenCache(data) {
   const encrypted = encrypt(JSON.stringify(data));
@@ -1239,9 +1378,33 @@ protocol.registerSchemesAsPrivileged([
   { scheme: 'local-resource', privileges: { secure: true, standard: true, supportFetchAPI: true, corsEnabled: true } }
 ]);
 
+const HEALTH_CHECK_DEFAULT_MS = 30 * 1000;
+const HEALTH_CHECK_MIN_MS = 15 * 1000;
+const HEALTH_CHECK_FAILURES_BEFORE_DISCONNECT = 3;
+
+function getHealthCheckIntervalMs() {
+  const minutes = Number(loadAppSettings().healthCheckMinutes);
+  if (!Number.isFinite(minutes) || minutes <= 0) return HEALTH_CHECK_DEFAULT_MS;
+  return Math.max(HEALTH_CHECK_MIN_MS, minutes * 60 * 1000);
+}
+
+function getTunnelGateway(tunIface) {
+  return new Promise((resolve) => {
+    if (!tunIface) return resolve(null);
+    execFile('ip', ['route', 'show', 'dev', tunIface], { encoding: 'utf8', timeout: 3000 }, (error, stdout) => {
+      if (error) return resolve(null);
+      // 0.2.0: regex corrigido (antes `/vias+([d.]+)/`, sem as barras — nunca casava).
+      const match = String(stdout || '').match(/\bvia\s+(\d{1,3}(?:\.\d{1,3}){3})\b/);
+      resolve(match ? match[1] : null);
+    });
+  });
+}
+
+// Resultado:
+//   ok: true  -> túnel funcional (ou sem evidência suficiente para afirmar o contrário)
+//   ok: false -> evidência concreta de túnel morto (gateway da VPN não responde)
 async function checkTunnelConnectivity(tunIface) {
   if (process.platform !== 'linux') return { ok: true, detail: 'unsupported-platform' };
-  const { execFile, execSync } = require('child_process');
 
   const ping = (host, iface) => new Promise((resolve) => {
     const args = ['-c', '2', '-W', '3', '-w', '5'];
@@ -1252,30 +1415,30 @@ async function checkTunnelConnectivity(tunIface) {
     });
   });
 
-  let gateway = null;
-  if (tunIface) {
-    try {
-      const out = execSync('ip route show dev ' + tunIface, { encoding: 'utf8', timeout: 3000 });
-      const m = out.match(/vias+([d.]+)/);
-      if (m) gateway = m[1];
-    } catch (_) {}
+  const gateway = await getTunnelGateway(tunIface);
+  if (gateway) {
+    // O gateway da VPN é o teste decisivo: responde -> túnel vivo, mesmo em split-tunnel
+    // (onde a internet não passa pela VPN e 8.8.8.8 via tun nunca responde).
+    const gwOk = await ping(gateway, tunIface || null);
+    return gwOk
+      ? { ok: true, detail: 'gw_ok', gateway }
+      : { ok: false, detail: 'gw_unreachable', gateway };
   }
 
   const extOk = await ping('8.8.8.8', tunIface || null);
   if (extOk) return { ok: true, detail: 'ext_ping_ok' };
 
-  if (gateway) {
-    const gwOk = await ping(gateway, tunIface || null);
-    if (!gwOk) return { ok: false, detail: 'gw_unreachable_and_ext_unreachable' };
-    return { ok: false, detail: 'gw_ok_ext_unreachable_server_dropped' };
-  }
-
-  return { ok: false, detail: 'ext_unreachable_no_gateway' };
+  // Sem gateway conhecido e sem rota de internet pela VPN: inconclusivo. Não derruba a sessão;
+  // o próprio OpenVPN (keepalive/ping-restart) detecta túnel morto nesse cenário.
+  return { ok: true, detail: 'inconclusive_no_gateway_ext_unreachable' };
 }
 
 
 function startTunnelHealthCheck() {
   if (tunnelHealthCheckInterval) return;
+
+  let consecutiveFailures = 0;
+  let checkInProgress = false;
 
   const declareDisconnected = (reason) => {
     vpnConnectionActive = false;
@@ -1284,69 +1447,101 @@ function startTunnelHealthCheck() {
       tunnelHealthCheckInterval = null;
     }
     stopShortIdRenewalTimer();
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('vpn-disconnected');
-      const normalizedReason = String(reason || '');
-      const message = normalizedReason.includes('connectivity_failed')
-        ? 'Túnel VPN encerrado: falha no teste de conectividade. Reconecte.'
-        : normalizedReason === 'process_gone' || normalizedReason === 'pid_gone'
-          ? 'Túnel VPN encerrado: processo OpenVPN não está mais ativo. Reconecte.'
-          : 'Túnel VPN encerrado pelo servidor. Reconecte.';
-      mainWindow.webContents.send('vpn-status', message);
-      mainWindow.webContents.send('vpn-log', `❌ Health-check VPN: ${message}\n`);
-    }
+    const normalizedReason = String(reason || '');
+    const message = normalizedReason.includes('connectivity_failed')
+      ? 'Túnel VPN encerrado: falha no teste de conectividade. Reconecte.'
+      : normalizedReason === 'process_gone' || normalizedReason === 'pid_gone'
+        ? 'Túnel VPN encerrado: processo OpenVPN não está mais ativo. Reconecte.'
+        : 'Túnel VPN encerrado pelo servidor. Reconecte.';
     logger.log('VPN', 'TUNNEL_HEALTH_CHECK_DISCONNECTED', { reason }, 'WARN');
+
+    const notify = () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('vpn-disconnected');
+        mainWindow.webContents.send('vpn-status', message);
+        mainWindow.webContents.send('vpn-log', `❌ Health-check VPN: ${message}\n`);
+      }
+    };
+
+    // 0.2.0: antes só avisava a UI e deixava o OpenVPN rodando — a próxima conexão era recusada
+    // com "Já existe uma conexão VPN ativa". Agora encerra o processo rastreado.
+    if (vpnProcess || refreshTrackedBluepexPid()) {
+      killVPNConnection({ source: 'health-check' })
+        .catch((error) => logger.log('VPN', 'TUNNEL_HEALTH_CHECK_KILL_FAILED', { error: error.message }, 'WARN'))
+        .finally(notify);
+    } else {
+      notify();
+    }
   };
 
-  tunnelHealthCheckInterval = setInterval(async () => {
-    if (!vpnConnectionActive) return;
+  const registerFailure = (reason, details) => {
+    consecutiveFailures += 1;
+    logger.log('VPN', 'TUNNEL_HEALTH_CHECK_FAILURE', {
+      reason,
+      consecutiveFailures,
+      threshold: HEALTH_CHECK_FAILURES_BEFORE_DISCONNECT,
+      ...details
+    }, 'WARN');
+    if (consecutiveFailures >= HEALTH_CHECK_FAILURES_BEFORE_DISCONNECT) {
+      declareDisconnected(reason);
+    }
+  };
 
-    const pid = getTrackedVpnPid();
-    const pidAlive = pid ? isVpnPidRunning(pid) : false;
+  const runCheck = async () => {
+    if (!vpnConnectionActive || checkInProgress || manualDisconnectInProgress) return;
+    checkInProgress = true;
+    try {
+      const pid = getTrackedVpnPid();
+      const pidAlive = pid ? isVpnPidRunning(pid) : false;
 
-    if (!pidAlive) {
-      const ifaceState = detectLocalVpnInterfaceState();
-      if (ifaceState.connected) {
-        // Tentar encontrar o PID real do openvpn (pode ter mudado após ping-restart ou pkexec)
-        const realPid = refreshTrackedBluepexPid();
-        if (realPid) {
-          logger.log('VPN', 'TUNNEL_HEALTH_CHECK_PID_UPDATED', { oldPid: pid, newPid: realPid }, 'WARN');
+      if (!pidAlive) {
+        const ifaceState = detectLocalVpnInterfaceState();
+        if (ifaceState.connected) {
+          // Tentar encontrar o PID real do openvpn (pode ter mudado após ping-restart ou pkexec)
+          const realPid = refreshTrackedBluepexPid();
+          if (realPid) {
+            logger.log('VPN', 'TUNNEL_HEALTH_CHECK_PID_UPDATED', { oldPid: pid, newPid: realPid }, 'WARN');
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('vpn-log', `ℹ️ Health-check VPN: processo OpenVPN atualizado (PID ${realPid}).\n`);
+            }
+            consecutiveFailures = 0;
+            return;
+          }
+          // Nenhum PID rastreável encontrado — verificar conectividade antes de declarar desconectado
+          const connectivity = await checkTunnelConnectivity(activeTunInterface);
+          logger.log('VPN', 'TUNNEL_CONNECTIVITY_CHECK_PID_GONE', { ...connectivity, tunIface: activeTunInterface }, 'WARN');
           if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('vpn-log', `ℹ️ Health-check VPN: processo OpenVPN atualizado (PID ${realPid}).\n`);
+            mainWindow.webContents.send('vpn-log', `⚠️ Health-check VPN: processo não localizado; teste de conectividade: ${connectivity.detail}.\n`);
+          }
+          if (!connectivity.ok) {
+            registerFailure('pid_gone_connectivity_failed:' + connectivity.detail, { tunIface: activeTunInterface });
+          } else {
+            consecutiveFailures = 0;
+            logger.log('VPN', 'TUNNEL_HEALTH_CHECK_PID_GONE_IFACE_OK', { pid, reason: 'pkexec_wrapper_ended_connectivity_ok' }, 'WARN');
           }
           return;
         }
-        // Nenhum PID rastreável encontrado — verificar conectividade antes de declarar desconectado
-        const connectivity = await checkTunnelConnectivity(activeTunInterface);
-        logger.log('VPN', 'TUNNEL_CONNECTIVITY_CHECK_PID_GONE', { ...connectivity, tunIface: activeTunInterface }, 'WARN');
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('vpn-log', `⚠️ Health-check VPN: processo não localizado; teste de conectividade: ${connectivity.detail}.\n`);
-        }
-        if (!connectivity.ok) {
-          declareDisconnected('pid_gone_connectivity_failed:' + connectivity.detail);
-        } else {
-          logger.log('VPN', 'TUNNEL_HEALTH_CHECK_PID_GONE_IFACE_OK', { pid, reason: 'pkexec_wrapper_ended_connectivity_ok' }, 'WARN');
-        }
+        // Processo e interface sumiram: evidência inequívoca, não precisa esperar novas falhas.
+        declareDisconnected(pid ? 'process_gone' : 'pid_gone');
         return;
       }
-      declareDisconnected(pid ? 'process_gone' : 'pid_gone');
-      return;
-    }
 
-    const connectivity = await checkTunnelConnectivity(activeTunInterface);
-    logger.log('VPN', 'TUNNEL_CONNECTIVITY_CHECK', { ...connectivity, tunIface: activeTunInterface });
-    if (!connectivity.ok && mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('vpn-log', `⚠️ Teste de conectividade VPN falhou: ${connectivity.detail}.\n`);
+      const connectivity = await checkTunnelConnectivity(activeTunInterface);
+      logger.log('VPN', 'TUNNEL_CONNECTIVITY_CHECK', { ...connectivity, tunIface: activeTunInterface });
+      if (connectivity.ok) {
+        consecutiveFailures = 0;
+        return;
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('vpn-log', `⚠️ Teste de conectividade VPN falhou (${consecutiveFailures + 1}/${HEALTH_CHECK_FAILURES_BEFORE_DISCONNECT}): ${connectivity.detail}.\n`);
+      }
+      registerFailure('connectivity_failed:' + connectivity.detail, { tunIface: activeTunInterface });
+    } finally {
+      checkInProgress = false;
     }
-    if (!connectivity.ok) {
-      declareDisconnected('connectivity_failed:' + connectivity.detail);
-    }
-  }, (() => {
-    const settings = loadAppSettings();
-    return settings.healthCheckMinutes && Number(settings.healthCheckMinutes) > 0
-      ? Number(settings.healthCheckMinutes) * 60 * 1000
-      : 30000;
-  })());
+  };
+
+  tunnelHealthCheckInterval = setInterval(() => { void runCheck(); }, getHealthCheckIntervalMs());
 }
 
 function stopTunnelHealthCheck() {
@@ -1355,6 +1550,15 @@ function stopTunnelHealthCheck() {
     tunnelHealthCheckInterval = null;
   }
   stopShortIdRenewalTimer();
+}
+
+const SHORT_ID_TTL_DEFAULT_MS = 8 * 60 * 60 * 1000;
+const SHORT_ID_TTL_MIN_MS = 5 * 60 * 1000;
+
+function getShortIdTtlMs() {
+  const minutes = Number(loadAppSettings().shortIdRenewMinutes);
+  if (!Number.isFinite(minutes) || minutes <= 0) return SHORT_ID_TTL_DEFAULT_MS;
+  return Math.max(SHORT_ID_TTL_MIN_MS, minutes * 60 * 1000);
 }
 
 function startShortIdRenewalTimer() {
@@ -1374,10 +1578,7 @@ function startShortIdRenewalTimer() {
     }
   };
 
-  const settings = loadAppSettings();
-  const intervalMs = settings.shortIdRenewMinutes && Number(settings.shortIdRenewMinutes) > 0
-    ? Math.max(30 * 1000, Math.min(60 * 1000, Number(settings.shortIdRenewMinutes) * 60 * 1000 / 3))
-    : 60 * 1000;
+  const intervalMs = Math.max(30 * 1000, Math.min(60 * 1000, getShortIdTtlMs() / 3));
 
   shortIdRenewalInterval = setInterval(renew, intervalMs);
   void renew();
@@ -2420,24 +2621,11 @@ ipcMain.handle('connect-openvpn-userpass-profile', async (event, profileId, user
         });
       }
 
-        if (process.platform === 'win32') {
-          try {
-            const currentRuntimeContent = fs.readFileSync(runtimeConfigPath, 'utf-8');
-            if (!/^\s*block-outside-dns\b/im.test(currentRuntimeContent)) {
-              fs.writeFileSync(runtimeConfigPath, currentRuntimeContent + '\nblock-outside-dns\n', 'utf-8');
-            }
-          } catch (_) {}
-        }
-
         authFilePath = path.join(profileDir, `openvpn_auth_${Date.now()}.txt`);
         const authLineBreak = '\n';
         const authPasswordLine = preSubmittedTotp ? `${normalizedPassword}|${normalizedTotpToken}` : normalizedPassword;
         const authFileContent = `${normalizedUsername}${authLineBreak}${authPasswordLine}${authLineBreak}`;
-        fs.writeFileSync(authFilePath, authFileContent, { encoding: 'utf8' });
-
-       if (process.platform !== 'win32') {
-         fs.chmodSync(authFilePath, 0o600);
-       }
+        writeSecretFile(authFilePath, authFileContent);
 
        console.log(`🔐 Arquivo de autenticação criado: ${authFilePath}`);
 
@@ -2464,6 +2652,8 @@ ipcMain.handle('connect-openvpn-userpass-profile', async (event, profileId, user
            mode: 'userpass'
          });
        }
+
+       applyWindowsBlockOutsideDns(runtimeConfigPath, openvpnArgs, connectionId);
 
       console.log('🔐 Executando OpenVPN...');
      
@@ -2573,32 +2763,8 @@ ipcMain.handle('connect-openvpn-userpass-profile', async (event, profileId, user
              }
          } else if (process.platform === 'win32') {
            // Detect OpenVPN installation path on Windows
-           const pf64 = process.env['ProgramFiles'] || 'C:\\Program Files';
-           const pf32 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-           const possiblePaths = [
-             `${pf64}\\OpenVPN\\bin\\openvpn.exe`,
-             `${pf32}\\OpenVPN\\bin\\openvpn.exe`,
-             `${pf64}\\OpenVPN Connect\\openvpn.exe`,
-             `${pf32}\\OpenVPN Connect\\openvpn.exe`,
-             'C:\\Program Files\\OpenVPN\\bin\\openvpn.exe',
-             'C:\\Program Files (x86)\\OpenVPN\\bin\\openvpn.exe',
-           ];
-
-          let openvpnPath = null;
-          for (const path of possiblePaths) {
-            if (fs.existsSync(path)) {
-              openvpnPath = path;
-              break;
-            }
-          }
-
+          const { path: openvpnPath, candidates: possiblePaths } = findWindowsOpenVpnPath();
           if (!openvpnPath) {
-            // Try to find via registry or PATH
-            try {
-              const { execSync } = require('child_process');
-              const result = execSync('where openvpn.exe 2>nul', { encoding: 'utf8' });
-              openvpnPath = result.trim().split('\n')[0];
-            } catch (e) {
               logger.log('CONNECTION', 'OPENVPN_NOT_FOUND_WINDOWS', {
                 connectionId,
                 searchedPaths: possiblePaths,
@@ -2612,8 +2778,8 @@ ipcMain.handle('connect-openvpn-userpass-profile', async (event, profileId, user
               }
               rejectOnce(new Error('OpenVPN não encontrado. Baixe em: https://openvpn.net/community-downloads/'));
               return;
-            }
           }
+          checkWindowsOpenVpnEnvironment(openvpnPath, connectionId);
 
           logger.log('CONNECTION', 'OPENVPN_PATH_DETECTED', {
             connectionId,
@@ -2847,6 +3013,7 @@ ipcMain.handle('connect-openvpn-userpass-profile', async (event, profileId, user
 
              mainWindow.webContents.send('vpn-connected', { pid: bluepexPid });
              startTunnelHealthCheck();
+             AUTO_RECONNECT.retryCount = 0;
              resolveOnce({ pid: bluepexPid });
 
             if (connectionTimeout) clearTimeout(connectionTimeout);
@@ -4132,6 +4299,8 @@ ipcMain.handle('login-azure', async (event, profileId) => {
 
   azureAuthContexts.set(profileId, {
     azureConfig,
+    pca: profilePca,
+    account: null,
     updatedAt: new Date().toISOString()
   });
 
@@ -4168,6 +4337,11 @@ ipcMain.handle('login-azure', async (event, profileId) => {
   try {
     const response = await profilePca.acquireTokenByDeviceCode(request);
     const { accessToken, account } = response;
+    const authContext = azureAuthContexts.get(profileId);
+    if (authContext) {
+      // Guardar conta + instância MSAL (com refresh token em memória) para renovar o token sem novo login.
+      azureAuthContexts.set(profileId, { ...authContext, account, updatedAt: new Date().toISOString() });
+    }
 
     let expiresAtIso;
     if (response.expiresOn instanceof Date) {
@@ -4266,15 +4440,34 @@ ipcMain.handle('publish-token', async (event, username, token, profileId) => {
   }
 });
 
+async function acquireFreshAzureToken(cache, azureConfig) {
+  const context = cache?.profile_id ? azureAuthContexts.get(cache.profile_id) : null;
+  if (!context?.pca || !context?.account) {
+    logger.log('AZURE', 'TOKEN_SILENT_RENEW_UNAVAILABLE', {
+      profileId: cache?.profile_id || null,
+      reason: 'no_msal_session_in_memory'
+    }, 'WARN');
+    return cache.access_token;
+  }
+  try {
+    const scopes = String(azureConfig?.scope || context.azureConfig?.scope || '').split(' ').filter(Boolean);
+    const result = await context.pca.acquireTokenSilent({ account: context.account, scopes, forceRefresh: true });
+    if (result?.accessToken) {
+      logger.log('AZURE', 'TOKEN_SILENT_RENEW_OK', { profileId: cache.profile_id });
+      return result.accessToken;
+    }
+  } catch (error) {
+    logger.log('AZURE', 'TOKEN_SILENT_RENEW_FAILED', { profileId: cache.profile_id, error: error.message }, 'WARN');
+  }
+  return cache.access_token;
+}
+
 async function renewShortIdIfNeeded(cache) {
-  const settings = loadAppSettings();
-  const SHORT_ID_TTL_MS = settings.shortIdRenewMinutes && Number(settings.shortIdRenewMinutes) > 0
-    ? Number(settings.shortIdRenewMinutes) * 60 * 1000
-    : 8 * 60 * 60 * 1000;
+  if (!cache?.short_id || !cache?.access_token) return;
+  const SHORT_ID_TTL_MS = getShortIdTtlMs();
   const RENEW_MARGIN_MS = Math.min(30 * 60 * 1000, SHORT_ID_TTL_MS * 0.1);
   const generatedAt = cache.short_id_generated_at ? new Date(cache.short_id_generated_at).getTime() : 0;
   const age = Date.now() - generatedAt;
-  if (!cache?.short_id || !cache?.access_token) return;
   if (age < SHORT_ID_TTL_MS - RENEW_MARGIN_MS) return;
   try {
     const profile = cache.profile_id ? await getAzureProfile(cache.profile_id) : null;
@@ -4292,7 +4485,14 @@ async function renewShortIdIfNeeded(cache) {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('vpn-log', '🔄 Renovando chave de autenticação VPN...\n');
     }
-    const resp = await axios.post(serverApi, { username: cache.username, jwt_token: cache.access_token });
+    // 0.2.0: o access token do Entra ID expira em ~1h; a renovação ocorre perto de 7h30, então
+    // reenviar o token original era rejeitado pelo backend. Obter token novo via MSAL silencioso.
+    const jwtToken = await acquireFreshAzureToken(cache, azureConfig);
+    if (jwtToken !== cache.access_token) {
+      cache.access_token = jwtToken;
+      writeTokenCache(cache);
+    }
+    const resp = await axios.post(serverApi, { username: cache.username, jwt_token: jwtToken });
     const newShortId = resp?.data?.short_id || resp?.data?.shortID || resp?.data?.data?.short_id || '';
     if (newShortId) {
       cache.short_id = newShortId;
@@ -4319,10 +4519,31 @@ async function renewShortIdIfNeeded(cache) {
 }
 
 
-ipcMain.handle('connect-openvpn', async () => {
+// 0.2.0: conexão Azure extraída para função nomeada (usada pelo IPC e pela reconexão automática)
+// e resolvendo o .ovpn do perfil selecionado em vez do caminho global de config.json.
+async function resolveAzureOvpnPath(profileId) {
+  const candidates = [];
+  if (profileId) candidates.push(profileId);
+  try {
+    const cached = readTokenCache();
+    if (cached?.profile_id && !candidates.includes(cached.profile_id)) candidates.push(cached.profile_id);
+  } catch (_) {}
+  for (const candidate of candidates) {
+    try {
+      const result = await loadOvnFromProfile(candidate, 'azure');
+      if (result?.success && result.path && fs.existsSync(result.path)) {
+        return { ovpnPath: result.path, profileId: candidate };
+      }
+    } catch (_) {}
+  }
+  return { ovpnPath: config?.openvpn_config || null, profileId: profileId || null };
+}
+
+async function connectAzureOpenVpn(requestedProfileId = null) {
   suppressNextReconnect = false;
   const connectionId = `conn_azure_${Date.now()}`;
   const pkexecAvailableGlobal = await checkPkexecAvailable();
+  const { ovpnPath: azureOvpnPath, profileId: azureProfileId } = await resolveAzureOvpnPath(requestedProfileId);
   return new Promise(async (resolve, reject) => {
     console.log(`🔗 [MAIN] connect-openvpn chamado - Timestamp: ${new Date().toISOString()}`);
 
@@ -4332,16 +4553,16 @@ ipcMain.handle('connect-openvpn', async () => {
       return;
     }
 
-    if (!config?.openvpn_config || !fs.existsSync(config.openvpn_config)) {
+    if (!azureOvpnPath || !fs.existsSync(azureOvpnPath)) {
       reject(new Error('Arquivo de configuração OpenVPN Azure não encontrado.'));
       return;
     }
 
     let configContent = '';
     try {
-      configContent = fs.readFileSync(config.openvpn_config, 'utf-8');
+      configContent = fs.readFileSync(azureOvpnPath, 'utf-8');
     } catch (readConfigError) {
-      console.log(`⚠️ Não foi possível ler conteúdo do .ovpn Azure (${config.openvpn_config}): ${readConfigError.message}`);
+      console.log(`⚠️ Não foi possível ler conteúdo do .ovpn Azure (${azureOvpnPath}): ${readConfigError.message}`);
     }
 
     let cache;
@@ -4380,20 +4601,13 @@ ipcMain.handle('connect-openvpn', async () => {
       hasShortId: true,
       shortIdLength: shortID.length,
       shortIdSuffix: shortID.slice(-4),
-      configPath: config.openvpn_config
+      configPath: azureOvpnPath
     });
 
-    fs.writeFileSync(authPath, `${azureUpn}\n${shortID}`, 'utf-8');
+    writeSecretFile(authPath, `${azureUpn}\n${shortID}\n`);
     console.log(`🔐 [Azure] auth-user-pass preparado com UPN: ${azureUpn}`);
 
-    if (process.platform === 'win32' && configContent && !/^\s*block-outside-dns\b/im.test(configContent)) {
-      try {
-        fs.writeFileSync(config.openvpn_config, configContent + '\nblock-outside-dns\n', 'utf-8');
-        configContent = configContent + '\nblock-outside-dns\n';
-      } catch (_) {}
-    }
-
-    const openvpnArgs = ['--config', config.openvpn_config, '--auth-user-pass', authPath];
+    const openvpnArgs = ['--config', azureOvpnPath, '--auth-user-pass', authPath];
     if (shouldEnableExplicitExitNotify(configContent)) {
       openvpnArgs.push('--explicit-exit-notify', '3');
       logger.log('CONNECTION', 'EXPLICIT_EXIT_NOTIFY_ENABLED', {
@@ -4402,6 +4616,7 @@ ipcMain.handle('connect-openvpn', async () => {
         mode: 'azure'
       });
     }
+    applyWindowsBlockOutsideDns(azureOvpnPath, openvpnArgs, connectionId);
     if (process.platform === 'linux') {
       openvpnArgs.push('--pull-filter', 'ignore', 'block-outside-dns');
       openvpnArgs.push('--pull-filter', 'ignore', 'comp-lzo');
@@ -4410,37 +4625,18 @@ ipcMain.handle('connect-openvpn', async () => {
     let openvpnCommand;
     let openvpnArgsFinal;
 
-    currentOvpnPath = config.openvpn_config;
+    currentOvpnPath = azureOvpnPath;
     currentElevationMethod = 'direct';
 
     if (process.platform === 'win32') {
-      // Detectar caminho real do OpenVPN no Windows (igual ao handler userpass)
-      const pf64Az = process.env['ProgramFiles'] || 'C:\\Program Files';
-      const pf32Az = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-      const possibleWinPaths = [
-        `${pf64Az}\\OpenVPN\\bin\\openvpn.exe`,
-        `${pf32Az}\\OpenVPN\\bin\\openvpn.exe`,
-        `${pf64Az}\\OpenVPN Connect\\openvpn.exe`,
-        `${pf32Az}\\OpenVPN Connect\\openvpn.exe`,
-        'C:\\Program Files\\OpenVPN\\bin\\openvpn.exe',
-        'C:\\Program Files (x86)\\OpenVPN\\bin\\openvpn.exe',
-      ];
-      let winOpenvpnPath = null;
-      for (const p of possibleWinPaths) {
-        if (fs.existsSync(p)) { winOpenvpnPath = p; break; }
-      }
+      const winOpenvpnPath = findWindowsOpenVpnPath().path;
       if (!winOpenvpnPath) {
-        try {
-          const { execSync } = require('child_process');
-          const r = execSync('where openvpn.exe 2>nul', { encoding: 'utf8' });
-          winOpenvpnPath = r.trim().split('\n')[0].trim();
-        } catch (_) {}
-      }
-      if (!winOpenvpnPath) {
-        cleanup();
+        // `cleanup` ainda não foi declarado neste ponto (TDZ); limpar o arquivo de credenciais diretamente.
+        try { fs.unlinkSync(authPath); } catch (_) {}
         reject(new Error('OpenVPN não encontrado. Instale o OpenVPN e tente novamente.'));
         return;
       }
+      checkWindowsOpenVpnEnvironment(winOpenvpnPath, connectionId);
       console.log(`🔐 [Azure/Win] OpenVPN encontrado: ${winOpenvpnPath}`);
       openvpnCommand = winOpenvpnPath;
       openvpnArgsFinal = openvpnArgs;
@@ -4493,9 +4689,9 @@ ipcMain.handle('connect-openvpn', async () => {
 
     const isAzureConnectedOutput = (output) => {
       if (!output || typeof output !== 'string') return false;
+      // 0.2.0: removido /\bConnected\b/ — casava com linhas que não indicam fim do handshake.
       return /Initialization Sequence Completed/i.test(output)
-        || /CONNECTED,SUCCESS/i.test(output)
-        || /\bConnected\b/i.test(output);
+        || /CONNECTED,SUCCESS/i.test(output);
     };
 
     const isAzureFatalOutput = (output) => {
@@ -4540,6 +4736,7 @@ ipcMain.handle('connect-openvpn', async () => {
         startTunnelHealthCheck();
       }
       startShortIdRenewalTimer();
+      AUTO_RECONNECT.retryCount = 0;
       console.log('✅ [Azure] VPN conectada com sucesso!');
       activeHistoryEntry = {
         id: connectionId,
@@ -4651,8 +4848,10 @@ ipcMain.handle('connect-openvpn', async () => {
       }
     };
 
+    // 0.2.0: aguardar a remoção do kill switch antes do spawn; sem await o DROP podia
+    // bloquear o próprio handshake da reconexão.
+    await disableKillSwitch().catch(() => {});
     try {
-      disableKillSwitch().catch(() => {});
       vpnProcess = spawn(openvpnCommand, openvpnArgsFinal, {
         stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...process.env, SYSTEMD_ASK_PASSWORD: '' }
@@ -4668,7 +4867,7 @@ ipcMain.handle('connect-openvpn', async () => {
       connectionId,
       profileId: 'azure',
       profileType: 'azure',
-      configPath: config.openvpn_config,
+      configPath: azureOvpnPath,
       authFilePath: authPath,
       vpnPid: vpnProcess.pid,
       wrapperPid: vpnProcess.pid
@@ -4881,9 +5080,9 @@ ipcMain.handle('connect-openvpn', async () => {
          }
          // RF010: reagendar reconexão se caiu inesperadamente
           if (code !== 0 && AUTO_RECONNECT.enabled && !azureAuthFailed && !manualDisconnect) {
-           AUTO_RECONNECT.lastProfileId = 'azure';
+           AUTO_RECONNECT.lastProfileId = azureProfileId || 'azure';
            AUTO_RECONNECT.lastProfileType = 'azure';
-           scheduleReconnect('azure', 'azure');
+           scheduleReconnect(azureProfileId || 'azure', 'azure');
          }
        }
 
@@ -4900,7 +5099,9 @@ ipcMain.handle('connect-openvpn', async () => {
          }
      });
   });
-});
+}
+
+ipcMain.handle('connect-openvpn', async (_event, profileId) => connectAzureOpenVpn(profileId || null));
 
 // ============ DESCONEXÃO VPN ============
 
@@ -4935,6 +5136,11 @@ async function killVPNConnection(options = {}) {
   // (allow_active=yes → sem prompt de senha em sessão ativa).
   // Fallback: sudo -n kill (sistemas com NOPASSWD configurado).
   const sudoKillPid = (pid, signal) => new Promise((resolve) => {
+    // 0.2.0: no Windows não existe pkexec/sudo (e o `sudo` nativo do Win11 abriria UAC).
+    if (process.platform === 'win32') {
+      windowsKillPid(pid, signal === 'SIGKILL').then(resolve);
+      return;
+    }
     const sigArg = signal === 'SIGKILL' ? '-9' : '-TERM';
     // Usa pkexec /bin/kill coberto pela policy com.bluepex.kill (allow_active=yes, sem prompt de senha)
     // Fallback: sudo -n kill se pkexec falhar (ex: sem DISPLAY ou polkit não instalado)
@@ -5308,17 +5514,30 @@ ipcMain.handle('get-memory-usage', () => {
 });
 
 // RF010: handler interno de reconexão automática
-ipcMain.on('internal-reconnect', (profileId, profileType) => {
+function runAutoReconnect(profileId, profileType) {
   console.log(`🔄 [RF010] Tentando reconexão para perfil ${profileId} (tipo: ${profileType})`);
   if (profileType === 'azure') {
-    ipcMain.emit('internal-invoke', 'connect-openvpn');
+    // 0.2.0: antes emitia 'internal-invoke', que não tinha listener — a reconexão Azure nunca acontecia.
+    // Reutiliza o short_id em cache; se falhar, agenda nova tentativa até o limite.
+    const azureProfileId = profileId && profileId !== 'azure' ? profileId : null;
+    connectAzureOpenVpn(azureProfileId).catch((error) => {
+      logger.log('CONNECTION', 'AZURE_AUTO_RECONNECT_FAILED', {
+        profileId,
+        attempt: AUTO_RECONNECT.retryCount,
+        error: error.message
+      }, 'WARN');
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('vpn-log', `⚠️ Reconexão automática falhou: ${error.message}\n`);
+      }
+      if (!suppressNextReconnect) scheduleReconnect(profileId, profileType);
+    });
   } else {
     // Para perfis de usuário, emite sinal para o renderer iniciar o connect novamente
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('vpn-auto-reconnect', { profileId, profileType });
     }
   }
-});
+}
 
 // ============ VERIFICAÇÃO DE STATUS VPN ============
 
@@ -5656,9 +5875,12 @@ function isPidAlive(pid) {
     if (process.platform === 'win32') {
       const output = execSync(`tasklist /FI "PID eq ${pidNumber}" /FO CSV /NH`, {
         encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe']
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true
       }).trim();
-      return !!output && !output.includes('No tasks are running');
+      // 0.2.0: independente de idioma. Antes comparava com "No tasks are running"; no Windows
+      // pt-BR a mensagem é outra e todo PID era considerado vivo. Linha CSV válida: "nome.exe","PID",...
+      return output.split(/\r?\n/).some((line) => line.includes(`"${pidNumber}"`));
     }
 
     process.kill(pidNumber, 0);
@@ -5943,13 +6165,9 @@ ipcMain.handle('get-connection-logs', async () => {
     const fs = require('fs');
     const path = require('path');
 
-    // Diretório de logs baseado na plataforma
-    let logDir;
-    if (process.platform === 'win32') {
-      logDir = path.join(process.env.APPDATA, 'BluePexVPN', 'logs');
-    } else {
-      logDir = '/var/log/bluepex-vpn';
-    }
+    // 0.2.0: usar o mesmo diretório do AppLogger (userData/logs). Antes apontava para
+    // %APPDATA%\BluePexVPN\logs e /var/log/bluepex-vpn, onde o app nunca grava.
+    const logDir = logger?.logDir || path.join(app.getPath('userData'), 'logs');
 
     const today = new Date().toISOString().split('T')[0];
     const logFile = path.join(logDir, `data_${today}.log`);

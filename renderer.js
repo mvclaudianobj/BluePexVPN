@@ -1279,7 +1279,7 @@ async function handleConnect() {
                 }
                 showStatus('Token publicado. Conectando VPN...', 'status');
 
-                const connectResult = await window.electronAPI.connectOpenVPN();
+                const connectResult = await window.electronAPI.connectOpenVPN(currentProfile.id);
                 if (!connectResult || !connectResult.pid) {
                     throw new Error('Falha ao conectar OpenVPN');
                 }

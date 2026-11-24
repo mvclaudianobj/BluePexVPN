@@ -19,7 +19,7 @@ globalThis.electronAPI = {
   publishToken: (username, token, profileId) => ipcRenderer.invoke('publish-token', username, token, profileId),
 
   // Conexões VPN
-  connectOpenVPN: () => ipcRenderer.invoke('connect-openvpn'),
+  connectOpenVPN: (profileId) => ipcRenderer.invoke('connect-openvpn', profileId),
   disconnectOpenVPN: (pid) => ipcRenderer.invoke('disconnect-openvpn', pid),
   killVPNConnection: () => ipcRenderer.invoke('kill-vpn-connection'),
   connectOpenVPNUserPassProfile: (profileId, username, password, totpToken) =>
