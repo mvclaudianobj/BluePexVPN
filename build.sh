@@ -88,10 +88,47 @@ if ! npm list electron-builder > /dev/null 2>&1; then
     echo ""
 fi
 
+# Build Windows (NSIS) a partir do Linux usando Wine
+build_windows() {
+    if ! command -v wine >/dev/null 2>&1; then
+        echo -e "${RED}❌ Wine não encontrado. Necessário para gerar o instalador Windows no Linux.${NC}"
+        echo -e "${RED}   Instale com: sudo apt install wine64 (ou wine)${NC}"
+        return 1
+    fi
+    echo -e "${BLUE}🍷 Wine: $(wine --version 2>/dev/null)${NC}"
+
+    if [ ! -f "build/OpenVPN-2.7_rc2-I009-amd64.msi" ]; then
+        echo -e "${RED}❌ MSI do OpenVPN não encontrado em build/ (embutido no instalador).${NC}"
+        return 1
+    fi
+
+    npx electron-builder --win --publish=never || return 1
+
+    VERSION=$(node -p "require('./package.json').version")
+    EXE_FILE="dist/BluePex.VPN.Setup.${VERSION}.exe"
+    if [ ! -f "$EXE_FILE" ]; then
+        echo -e "${RED}❌ Instalador não encontrado: $EXE_FILE${NC}"
+        return 1
+    fi
+
+    SHA256_EXE=$(sha256sum "$EXE_FILE" | awk '{print $1}')
+    echo "$SHA256_EXE  $(basename "$EXE_FILE")" > "${EXE_FILE}.sha256"
+    if [ -f dist/latest.yml ]; then
+        if ! grep -q "^sha256:" dist/latest.yml; then
+            sed -i "/^sha512: .*/a\\sha256: $SHA256_EXE" dist/latest.yml
+        else
+            sed -i "s/^sha256: .*/sha256: $SHA256_EXE/" dist/latest.yml
+        fi
+    fi
+    echo -e "${GREEN}✅ Instalador Windows: $EXE_FILE${NC}"
+    echo -e "${GREEN}   SHA256: $SHA256_EXE${NC}"
+    return 0
+}
+
 # Menu de opções
 echo "Escolha a plataforma para build:"
 echo "1) Linux (DEB + RPM + AppImage) - sem latest-linux.yml"
-echo "2) Windows (NSIS Installer)"
+echo "2) Windows (NSIS Installer via Wine)"
 echo "3) Todas as plataformas"
 echo "4) Apenas DEB"
 echo "5) Apenas RPM"
@@ -111,8 +148,8 @@ case $choice in
         BUILD_RESULT=$?
         ;;
     2)
-        echo -e "${BLUE}🪟 Buildando para Windows...${NC}"
-        npm run build:win
+        echo -e "${BLUE}🪟 Buildando para Windows (Wine)...${NC}"
+        build_windows
         BUILD_RESULT=$?
         ;;
     3)
