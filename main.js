@@ -1467,8 +1467,27 @@ function startTunnelHealthCheck() {
     // com "Já existe uma conexão VPN ativa". Agora encerra o processo rastreado.
     if (vpnProcess || refreshTrackedBluepexPid()) {
       killVPNConnection({ source: 'health-check' })
-        .catch((error) => logger.log('VPN', 'TUNNEL_HEALTH_CHECK_KILL_FAILED', { error: error.message }, 'WARN'))
-        .finally(notify);
+        .then((result) => {
+          if (result?.success) {
+            notify();
+            return;
+          }
+          // Card #10715: nunca mostrar "desconectado" com o OpenVPN ainda vivo — a UI ficava sem
+          // botão de desconectar e recusava nova conexão. Manter estado conectado e o controle ativo.
+          vpnConnectionActive = true;
+          logger.log('VPN', 'TUNNEL_HEALTH_CHECK_KILL_FAILED', { reason, error: result?.error || null }, 'WARN');
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('vpn-status', 'Falha no túnel VPN detectada, mas o processo não pôde ser encerrado automaticamente. Clique em Desconectar.');
+            mainWindow.webContents.send('vpn-log', `⚠️ Health-check VPN: ${message} Encerramento automático não confirmado: ${result?.error || 'erro desconhecido'}\n`);
+          }
+        })
+        .catch((error) => {
+          vpnConnectionActive = true;
+          logger.log('VPN', 'TUNNEL_HEALTH_CHECK_KILL_FAILED', { reason, error: error.message }, 'WARN');
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('vpn-status', 'Falha no túnel VPN detectada, mas o processo não pôde ser encerrado automaticamente. Clique em Desconectar.');
+          }
+        });
     } else {
       notify();
     }
