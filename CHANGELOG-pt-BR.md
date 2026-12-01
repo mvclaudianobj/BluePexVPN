@@ -41,6 +41,20 @@ Baseada no estado publicado da 0.1.9 (`2990aec`).
 - Contador de tentativas zera após reconexão bem-sucedida
 - Kill switch é removido (com `await`) antes de iniciar o OpenVPN, evitando bloquear o próprio handshake
 
+### 🧪 Ajustes durante os testes
+
+- 26/11/2026: se o encerramento automático do OpenVPN falhar (health-check), a tela não marca mais a VPN como desconectada com o túnel ativo; mantém o estado conectado e orienta a usar Desconectar
+- 01/12/2026: versão do OpenVPN reconhecida em builds sem patch (ex.: `2.7_rc2`; antes registrava `unknown`)
+- 01/12/2026: certificado do servidor que não confere com a CA do perfil (`VERIFY ERROR` / `certificate verify failed`) encerra a tentativa na hora com orientação para reexportar o `.ovpn`, em vez de aguardar o timeout de 60s
+
+### 📦 Publicação
+
+- 01/12/2026: artefatos de teste em https://wsutm.bluepex.com/bluepexvpn/ (aba Alpha), build de `9cf3cf2`. Alpha fora do `latest*.yml`: instalação apenas manual
+  - `BluePex.VPN.Setup.0.2.0-alpha.exe` — `5c658419dc081c6693790dcc2d9ca867e96ed9cf658ee615b9209a39c9cfd8f3`
+  - `bluepex-vpn-0.2.0-alpha.AppImage` — `38a1826e21c81bb33a6cd247e3ad1fce719803f5ce7fc7e1a76262719e0ffc9d`
+  - `bluepex-vpn_0.2.0-alpha_amd64.deb` — `1b6f34cac62a563ef9e16f52e5838c6a4aeb73a4e971b7fb8609eed2b072a7a3`
+  - `bluepex-vpn-0.2.0-alpha.x86_64.rpm` — `f40d3d6a0bf9997f4f6f13093e51ce61b6906f55619de1cfb0ed0931518a25ef`
+
 ---
 
 ## [0.1.8] - beta
