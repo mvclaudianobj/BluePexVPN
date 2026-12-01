@@ -995,9 +995,11 @@ function getOpenVpnVersion(openvpnPath) {
     // `openvpn --version` sai com código 1 em várias builds; a saída continua válida.
     output = `${error.stdout || ''}${error.stderr || ''}`;
   }
-  const match = String(output).match(/OpenVPN\s+(\d+)\.(\d+)\.(\d+)/i);
+  // Aceita também builds sem patch, ex.: "OpenVPN 2.7_rc2" -> 2.7.0
+  const match = String(output).match(/OpenVPN\s+(\d+)\.(\d+)(?:\.(\d+))?/i);
   if (!match) return null;
-  return { text: `${match[1]}.${match[2]}.${match[3]}`, parts: match.slice(1, 4).map(Number) };
+  const parts = [Number(match[1]), Number(match[2]), Number(match[3] || 0)];
+  return { text: parts.join('.'), parts };
 }
 
 function isVersionBelow(parts, minimum) {
