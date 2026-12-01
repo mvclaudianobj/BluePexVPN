@@ -1002,6 +1002,14 @@ function getOpenVpnVersion(openvpnPath) {
   return { text: parts.join('.'), parts };
 }
 
+// Falha de verificação do certificado do servidor: o OpenVPN reinicia para
+// sempre e o app só desistiria no timeout. Detecta para falhar na hora.
+const OPENVPN_CERT_MISMATCH_MESSAGE = 'Certificado do servidor VPN não confere com a CA do perfil. Exporte novamente o arquivo .ovpn no UTM e importe no BluePex VPN.';
+
+function isOpenVpnCertVerifyFailure(output) {
+  return /VERIFY ERROR|certificate verify failed/i.test(String(output || ''));
+}
+
 function isVersionBelow(parts, minimum) {
   for (let i = 0; i < minimum.length; i++) {
     if ((parts[i] || 0) < minimum[i]) return true;
@@ -2943,6 +2951,27 @@ ipcMain.handle('connect-openvpn-userpass-profile', async (event, profileId, user
          }
        };
 
+        let certFailureHandled = false;
+        const handleCertVerifyFailure = (source, output) => {
+          if (certFailureHandled || connectionEstablished) return;
+          certFailureHandled = true;
+          if (connectionTimeout) clearTimeout(connectionTimeout);
+          ipcMain.removeAllListeners('send-challenge-response');
+          transientPassword = null;
+          if (currentLocalChallengeContext?.connectionId === connectionId) currentLocalChallengeContext = null;
+          logger.log('CONNECTION', 'CERT_VERIFY_FAILED', {
+            connectionId,
+            profileId,
+            source,
+            output: String(output || '').slice(-500)
+          }, 'ERROR');
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('vpn-status', OPENVPN_CERT_MISMATCH_MESSAGE);
+          }
+          abortPendingConnection('certificado_nao_confere');
+          rejectOnce(new Error(OPENVPN_CERT_MISMATCH_MESSAGE));
+        };
+
         const abortPendingConnection = (reason) => {
           if (!vpnProcess || vpnProcess.killed || connectionEstablished) {
             return;
@@ -2990,6 +3019,11 @@ ipcMain.handle('connect-openvpn-userpass-profile', async (event, profileId, user
 
            if (output.includes('AUTH_FAILED') && !authFailed) {
              handleAuthFailure('stdout');
+             return;
+           }
+
+           if (isOpenVpnCertVerifyFailure(output)) {
+             handleCertVerifyFailure('stdout', output);
              return;
            }
 
@@ -3095,6 +3129,11 @@ ipcMain.handle('connect-openvpn-userpass-profile', async (event, profileId, user
               handleAuthFailure('stderr');
               return;
             }
+
+          if (isOpenVpnCertVerifyFailure(error)) {
+            handleCertVerifyFailure('stderr', error);
+            return;
+          }
 
           if (openvpnCommand === 'sudo' && isSudoPasswordRequired(error)) {
             console.error('❌ sudo -n requer senha/interação para OpenVPN com stdin preservado');
@@ -4718,6 +4757,7 @@ async function connectAzureOpenVpn(requestedProfileId = null) {
     const isAzureFatalOutput = (output) => {
       if (!output || typeof output !== 'string') return false;
       return /AUTH_FAILED/i.test(output)
+        || isOpenVpnCertVerifyFailure(output)
         || /Cannot open TUN\/TAP dev/i.test(output)
         || /Failed to open tun\/tap interface/i.test(output)
         || /Exiting due to fatal error/i.test(output)
@@ -4830,10 +4870,11 @@ async function connectAzureOpenVpn(requestedProfileId = null) {
       if (connectionEstablished || azureFatalFailed) return;
       azureFatalFailed = true;
       suppressNextReconnect = true;
-      lastErrorOutput = getAzureFatalLine(output);
+      const certMismatch = isOpenVpnCertVerifyFailure(output);
+      lastErrorOutput = certMismatch ? OPENVPN_CERT_MISMATCH_MESSAGE : getAzureFatalLine(output);
 
       if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('vpn-status', `Erro fatal no OpenVPN Azure: ${lastErrorOutput}`);
+        mainWindow.webContents.send('vpn-status', certMismatch ? lastErrorOutput : `Erro fatal no OpenVPN Azure: ${lastErrorOutput}`);
       }
 
       if (connectionTimeout) clearTimeout(connectionTimeout);
@@ -4854,7 +4895,7 @@ async function connectAzureOpenVpn(requestedProfileId = null) {
         });
       });
 
-      rejectOnce(new Error(`Erro fatal no OpenVPN Azure: ${lastErrorOutput}`));
+      rejectOnce(new Error(certMismatch ? lastErrorOutput : `Erro fatal no OpenVPN Azure: ${lastErrorOutput}`));
     };
 
     const cleanup = () => {
