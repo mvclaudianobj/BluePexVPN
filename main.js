@@ -4522,13 +4522,13 @@ async function acquireFreshAzureToken(cache, azureConfig) {
   return cache.access_token;
 }
 
-async function renewShortIdIfNeeded(cache) {
+async function renewShortIdIfNeeded(cache, options = {}) {
   if (!cache?.short_id || !cache?.access_token) return;
   const SHORT_ID_TTL_MS = getShortIdTtlMs();
   const RENEW_MARGIN_MS = Math.min(30 * 60 * 1000, SHORT_ID_TTL_MS * 0.1);
   const generatedAt = cache.short_id_generated_at ? new Date(cache.short_id_generated_at).getTime() : 0;
   const age = Date.now() - generatedAt;
-  if (age < SHORT_ID_TTL_MS - RENEW_MARGIN_MS) return;
+  if (!options.force && age < SHORT_ID_TTL_MS - RENEW_MARGIN_MS) return;
   try {
     const profile = cache.profile_id ? await getAzureProfile(cache.profile_id) : null;
     const azureConfig = mergeAzureConfig(profile?.azureConfig, config);
@@ -4560,7 +4560,19 @@ async function renewShortIdIfNeeded(cache) {
       cache.short_id_generated_at = new Date().toISOString();
       cache.profile_id = cache.profile_id || profile?.id || null;
       writeTokenCache(cache);
-      logger.log('AZURE', 'SHORT_ID_RENEW_OK', { username: cache.username });
+      logger.log('AZURE', 'SHORT_ID_RENEW_OK', { username: cache.username, forced: !!options.force });
+      // 0.2.0: o OpenVPN Azure roda com --auth-nocache e relê este arquivo a cada nova
+      // autenticação (reinício por ping-restart, renegociação). Atualizá-lo faz o processo
+      // em execução usar o short_id novo em vez do antigo.
+      try {
+        if (vpnConnectionActive && fs.existsSync(authPath)) {
+          const upn = String(cache.username || '').trim().replace(/[\r\n]/g, '');
+          writeSecretFile(authPath, `${upn}\n${newShortId}\n`);
+          logger.log('AZURE', 'AUTH_FILE_REFRESHED', { shortIdSuffix: String(newShortId).slice(-4) });
+        }
+      } catch (authFileError) {
+        logger.log('AZURE', 'AUTH_FILE_REFRESH_FAILED', { error: authFileError.message }, 'WARN');
+      }
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('vpn-log', '✅ Chave de autenticação renovada com sucesso.\n');
       }
@@ -4667,7 +4679,8 @@ async function connectAzureOpenVpn(requestedProfileId = null) {
     writeSecretFile(authPath, `${azureUpn}\n${shortID}\n`);
     console.log(`🔐 [Azure] auth-user-pass preparado com UPN: ${azureUpn}`);
 
-    const openvpnArgs = ['--config', azureOvpnPath, '--auth-user-pass', authPath];
+    // --auth-nocache: a cada reautenticação o OpenVPN relê o arquivo (mantido atualizado pela renovação do short_id).
+    const openvpnArgs = ['--config', azureOvpnPath, '--auth-user-pass', authPath, '--auth-nocache'];
     if (shouldEnableExplicitExitNotify(configContent)) {
       openvpnArgs.push('--explicit-exit-notify', '3');
       logger.log('CONNECTION', 'EXPLICIT_EXIT_NOTIFY_ENABLED', {
@@ -4898,8 +4911,19 @@ async function connectAzureOpenVpn(requestedProfileId = null) {
       rejectOnce(new Error(certMismatch ? lastErrorOutput : `Erro fatal no OpenVPN Azure: ${lastErrorOutput}`));
     };
 
+    // 0.2.0: reinício do próprio OpenVPN (ping-restart) após conexão estabelecida.
+    let azureRestartPending = false;
+    let azureRestartTimer = null;
+    const clearAzureRestartTimer = () => {
+      if (azureRestartTimer) {
+        clearTimeout(azureRestartTimer);
+        azureRestartTimer = null;
+      }
+    };
+
     const cleanup = () => {
       if (connectionTimeout) clearTimeout(connectionTimeout);
+      clearAzureRestartTimer();
       clearAzureFallbackInterval();
       try {
         if (fs.existsSync(authPath)) {
@@ -4992,20 +5016,67 @@ async function connectAzureOpenVpn(requestedProfileId = null) {
     let replayErrorTimer = null;
     const replayPacketIds = new Set();
 
-    const handleAzureServerDisconnect = async (reason, details = {}) => {
-      if (manualDisconnectInProgress || !connectionEstablished || !vpnConnectionActive) return;
-      logger.log('VPN', 'AZURE_SERVER_DISCONNECT_DETECTED', { reason, ...details }, 'WARN');
+    // 0.2.0: antes o app matava o OpenVPN ao primeiro "Inactivity timeout (--ping-restart)" e
+    // bloqueava a reconexão automática: uma oscilação de rede virava queda definitiva ("Reconecte").
+    // Agora o OpenVPN tem uma janela para se restabelecer sozinho reaproveitando o short_id atual
+    // (relido do arquivo via --auth-nocache). Se não voltar, o app reconecta por conta própria.
+    const AZURE_RESTART_GRACE_MS = 90 * 1000;
+
+    const giveUpAzureRestart = async (why, { renewShortId = false } = {}) => {
+      if (!azureRestartPending) return;
+      azureRestartPending = false;
+      clearAzureRestartTimer();
+      if (manualDisconnectInProgress) return;
+
+      logger.log('VPN', 'AZURE_RESTART_FAILED', { why, renewShortId }, 'WARN');
       vpnConnectionActive = false;
       stopTunnelHealthCheck();
       if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('vpn-status', 'Conexão encerrada pelo servidor. Desconectando...');
+        mainWindow.webContents.send('vpn-status', 'Conexão com o servidor perdida. Reconectando...');
       }
       try {
         await killVPNConnection({ source: 'server' });
       } catch (_) {}
-      if (mainWindow && !mainWindow.isDestroyed()) {
+
+      if (renewShortId) {
+        try {
+          await renewShortIdIfNeeded(readTokenCache(), { force: true });
+        } catch (renewError) {
+          logger.log('AZURE', 'SHORT_ID_FORCED_RENEW_FAILED', { error: renewError.message }, 'WARN');
+        }
+      }
+
+      if (AUTO_RECONNECT.enabled) {
+        AUTO_RECONNECT.lastProfileId = azureProfileId || 'azure';
+        AUTO_RECONNECT.lastProfileType = 'azure';
+        scheduleReconnect(azureProfileId || 'azure', 'azure');
+      } else if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('vpn-disconnected');
         mainWindow.webContents.send('vpn-status', 'Conexão encerrada pelo servidor. Reconecte.');
+      }
+    };
+
+    const handleAzureServerDisconnect = (reason, details = {}) => {
+      if (manualDisconnectInProgress || !connectionEstablished || !vpnConnectionActive) return;
+      if (azureRestartPending) return;
+      azureRestartPending = true;
+      logger.log('VPN', 'AZURE_SERVER_DISCONNECT_DETECTED', { reason, graceMs: AZURE_RESTART_GRACE_MS, ...details }, 'WARN');
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('vpn-status', 'Conexão com o servidor interrompida. Restabelecendo...');
+      }
+      clearAzureRestartTimer();
+      azureRestartTimer = setTimeout(() => {
+        giveUpAzureRestart('restart_timeout').catch(() => {});
+      }, AZURE_RESTART_GRACE_MS);
+    };
+
+    const handleAzureRestartRecovered = (source) => {
+      if (!azureRestartPending) return;
+      azureRestartPending = false;
+      clearAzureRestartTimer();
+      logger.log('VPN', 'AZURE_RESTART_RECOVERED', { source });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('vpn-status', 'Conexão restabelecida.');
       }
     };
 
@@ -5039,6 +5110,17 @@ async function connectAzureOpenVpn(requestedProfileId = null) {
         mainWindow.webContents.send('vpn-log', output);
       }
 
+      if (azureRestartPending && isAzureConnectedOutput(output)) {
+        handleAzureRestartRecovered('stdout');
+        return;
+      }
+
+      if (azureRestartPending && /AUTH_FAILED/i.test(output)) {
+        // short_id recusado ao se reautenticar no reinício: renovar e reconectar pelo app.
+        giveUpAzureRestart('auth_failed_after_restart', { renewShortId: true }).catch(() => {});
+        return;
+      }
+
       if (connectionEstablished && isAzureServerDisconnectOutput(output)) {
         handleAzureServerDisconnect('openvpn_restart', { output: output.slice(-500) });
         return;
@@ -5070,6 +5152,16 @@ async function connectAzureOpenVpn(requestedProfileId = null) {
 
       if (isAzureConnectedOutput(errorText) && !connectionEstablished) {
         handleAzureConnected('stderr', errorText);
+        return;
+      }
+
+      if (azureRestartPending && isAzureConnectedOutput(errorText)) {
+        handleAzureRestartRecovered('stderr');
+        return;
+      }
+
+      if (azureRestartPending && /AUTH_FAILED/i.test(errorText)) {
+        giveUpAzureRestart('auth_failed_after_restart', { renewShortId: true }).catch(() => {});
         return;
       }
 
