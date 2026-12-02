@@ -46,6 +46,9 @@ Baseada no estado publicado da 0.1.9 (`2990aec`).
 - 26/11/2026: se o encerramento automático do OpenVPN falhar (health-check), a tela não marca mais a VPN como desconectada com o túnel ativo; mantém o estado conectado e orienta a usar Desconectar
 - 01/12/2026: versão do OpenVPN reconhecida em builds sem patch (ex.: `2.7_rc2`; antes registrava `unknown`)
 - 01/12/2026: certificado do servidor que não confere com a CA do perfil (`VERIFY ERROR` / `certificate verify failed`) encerra a tentativa na hora com orientação para reexportar o `.ovpn`, em vez de aguardar o timeout de 60s
+- 02/12/2026: Azure não derruba mais a VPN no `Inactivity timeout (--ping-restart)`. Antes o app encerrava o OpenVPN e suprimia a reconexão ("Conexão encerrada pelo servidor. Reconecte."). Agora há janela de 90s para o OpenVPN se restabelecer sozinho (`AZURE_RESTART_RECOVERED`); sem recuperação, o app reconecta automaticamente reaproveitando o `short_id` (`AZURE_RESTART_FAILED` + reconexão). `AUTH_FAILED` no reinício força a renovação do `short_id` antes de reconectar
+- 02/12/2026: OpenVPN Azure com `--auth-nocache`; a renovação do `short_id` regrava o arquivo de credencial (`AUTH_FILE_REFRESHED`), então reautenticações do processo em execução usam o `short_id` atual
+- 02/12/2026: validado no Windows 10 (VM) derrubando o link de rede: queda curta recuperou sozinha; queda longa reconectou pelo app sem novo login
 
 ### 📦 Publicação
 
@@ -54,6 +57,11 @@ Baseada no estado publicado da 0.1.9 (`2990aec`).
   - `bluepex-vpn-0.2.0-alpha.AppImage` — `38a1826e21c81bb33a6cd247e3ad1fce719803f5ce7fc7e1a76262719e0ffc9d`
   - `bluepex-vpn_0.2.0-alpha_amd64.deb` — `1b6f34cac62a563ef9e16f52e5838c6a4aeb73a4e971b7fb8609eed2b072a7a3`
   - `bluepex-vpn-0.2.0-alpha.x86_64.rpm` — `f40d3d6a0bf9997f4f6f13093e51ce61b6906f55619de1cfb0ed0931518a25ef`
+- 02/12/2026: artefatos substituídos pelo build de `633d1a3` (build Windows 02/12/2026 10:13)
+  - `BluePex.VPN.Setup.0.2.0-alpha.exe` — `b57905a3123fe5ac4ed009e50ba2cf16f7398f171a6c19dcdbce1b11878ec3b9`
+  - `bluepex-vpn-0.2.0-alpha.AppImage` — `5edf40a1aae5526be499c2431ca71d983d7a957d2b52d8c66ba48c503dd041cb`
+  - `bluepex-vpn_0.2.0-alpha_amd64.deb` — `9d46cefd4ce995e6a32d08e662d89e5832f07b9241c1a059620159c4849ff423`
+  - `bluepex-vpn-0.2.0-alpha.x86_64.rpm` — `6e993e021c07f5c6caf57b0cc91c65be7bb54c533828bbd218232c22b5883202`
 
 ---
 
