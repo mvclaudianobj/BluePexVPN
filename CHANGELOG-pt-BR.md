@@ -48,6 +48,7 @@ Baseada no estado publicado da 0.1.9 (`2990aec`).
 - 01/12/2026: certificado do servidor que não confere com a CA do perfil (`VERIFY ERROR` / `certificate verify failed`) encerra a tentativa na hora com orientação para reexportar o `.ovpn`, em vez de aguardar o timeout de 60s
 - 02/12/2026: Azure não derruba mais a VPN no `Inactivity timeout (--ping-restart)`. Antes o app encerrava o OpenVPN e suprimia a reconexão ("Conexão encerrada pelo servidor. Reconecte."). Agora há janela de 90s para o OpenVPN se restabelecer sozinho (`AZURE_RESTART_RECOVERED`); sem recuperação, o app reconecta automaticamente reaproveitando o `short_id` (`AZURE_RESTART_FAILED` + reconexão). `AUTH_FAILED` no reinício força a renovação do `short_id` antes de reconectar
 - 02/12/2026: OpenVPN Azure com `--auth-nocache`; a renovação do `short_id` regrava o arquivo de credencial (`AUTH_FILE_REFRESHED`), então reautenticações do processo em execução usam o `short_id` atual
+- 03/12/2026: intervalo padrão de renovação do `short_id` passa de 8h para 7 dias quando não configurado em Avançado, enquanto a queda observada na renovação periódica é investigada; o valor configurado manualmente continua valendo
 - 02/12/2026: validado no Windows 10 (VM) derrubando o link de rede: queda curta recuperou sozinha; queda longa reconectou pelo app sem novo login
 
 ### 📦 Publicação

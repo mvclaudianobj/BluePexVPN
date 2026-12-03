@@ -1581,7 +1581,9 @@ function stopTunnelHealthCheck() {
   stopShortIdRenewalTimer();
 }
 
-const SHORT_ID_TTL_DEFAULT_MS = 8 * 60 * 60 * 1000;
+// Padrão de 7 dias enquanto a causa da queda na renovação periódica é investigada:
+// sem configuração explícita, o short_id da conexão não é trocado durante a sessão.
+const SHORT_ID_TTL_DEFAULT_MS = 7 * 24 * 60 * 60 * 1000;
 const SHORT_ID_TTL_MIN_MS = 5 * 60 * 1000;
 
 function getShortIdTtlMs() {
@@ -4545,7 +4547,7 @@ async function renewShortIdIfNeeded(cache, options = {}) {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('vpn-log', '🔄 Renovando chave de autenticação VPN...\n');
     }
-    // 0.2.0: o access token do Entra ID expira em ~1h; a renovação ocorre perto de 7h30, então
+    // 0.2.0: o access token do Entra ID expira em ~1h; a renovação ocorre bem depois disso, então
     // reenviar o token original era rejeitado pelo backend. Obter token novo via MSAL silencioso.
     const jwtToken = await acquireFreshAzureToken(cache, azureConfig);
     if (jwtToken !== cache.access_token) {
