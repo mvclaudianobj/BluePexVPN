@@ -101,6 +101,15 @@
     DetailPrint "OpenVPN já está instalado — ignorando instalação."
 
   OpenVPNDone:
+  # 0.2.0: usuário sem administrador conecta pelo serviço interativo do OpenVPN
+  # (ovpn_admin_group -> BUILTIN\Usuários; detalhes em build/iservice-setup.ps1).
+  DetailPrint "Configurando servico interativo do OpenVPN para usuarios sem administrador..."
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\iservice-setup.ps1" "${BUILD_RESOURCES_DIR}\iservice-setup.ps1"
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\iservice-setup.ps1"'
+  Pop $0
+  DetailPrint "Configuracao do servico interativo retornou: $0"
+
   Pop $R9
   Pop $R3
   Pop $R2

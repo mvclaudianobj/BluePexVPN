@@ -11,6 +11,7 @@ const { dialog } = require('electron');
 const ps = require('ps-node');
 const crypto = require('crypto');
 const { autoUpdater } = require('electron-updater');
+const { spawnOpenVpnViaService } = require('./openvpn-iservice');
 
 // ============ SISTEMA DE LOGGING ============
 
@@ -1036,7 +1037,7 @@ function checkWindowsOpenVpnEnvironment(openvpnPath, connectionId) {
     mainWindow.webContents.send('vpn-log', `⚠️ OpenVPN ${version.text} instalado está desatualizado (mínimo recomendado ${MIN_WINDOWS_OPENVPN_VERSION.join('.')}). Reinstale o BluePex VPN ou atualize o OpenVPN.\n`);
   }
   if (!elevated) {
-    mainWindow.webContents.send('vpn-log', '⚠️ BluePex VPN sem privilégio de administrador: bloqueio de DNS externo desativado e o OpenVPN pode não conseguir ajustar rotas/MTU.\n');
+    mainWindow.webContents.send('vpn-log', 'ℹ️ BluePex VPN sem privilégio de administrador: o OpenVPN será iniciado pelo serviço interativo do OpenVPN (rotas e IP aplicados pelo serviço; bloqueio de DNS externo desativado).\n');
   }
 }
 
@@ -1065,6 +1066,32 @@ function applyWindowsBlockOutsideDns(configFilePath, openvpnArgs, connectionId) 
     openvpnArgs.push('--pull-filter', 'ignore', 'block-outside-dns');
     logger.log('CONNECTION', 'BLOCK_OUTSIDE_DNS_SKIPPED_NOT_ELEVATED', { connectionId }, 'WARN');
   }
+}
+
+// 0.2.0: sem administrador no Windows, o OpenVPN sobe pelo serviço interativo
+// (OpenVPNServiceInteractive), que aplica rotas/IP/DNS em nome do usuário. Com administrador
+// (ou fora do Windows) mantém o spawn direto.
+function spawnOpenVpnProcess(openvpnCommand, openvpnArgs, spawnOptions, { connectionId, workdir } = {}) {
+  if (process.platform !== 'win32' || isWindowsElevated()) {
+    return spawn(openvpnCommand, openvpnArgs, spawnOptions);
+  }
+  const stamp = Date.now();
+  const proc = spawnOpenVpnViaService({
+    openvpnPath: openvpnCommand,
+    args: openvpnArgs,
+    workdir,
+    logPath: path.join(workdir, 'openvpn-service.log'),
+    managementPasswordPath: path.join(workdir, `openvpn_mgmt_${stamp}.txt`),
+    writeSecretFile,
+    log: (event, data, level) => logger.log('CONNECTION', event, { connectionId, ...data }, level || 'INFO')
+  });
+  proc.on('spawn', () => {
+    if (currentConnectionMeta?.connectionId === connectionId && proc.pid) {
+      currentConnectionMeta = { ...currentConnectionMeta, vpnPid: proc.pid, wrapperPid: proc.pid };
+      persistBluepexConnectionMeta(currentConnectionMeta);
+    }
+  });
+  return proc;
 }
 
 // Mata um PID específico no Windows sem depender de pkexec/sudo.
@@ -2843,7 +2870,10 @@ ipcMain.handle('connect-openvpn-userpass-profile', async (event, profileId, user
         }
 
           await disableKillSwitch();
-          vpnProcess = spawn(openvpnCommand, openvpnArgsFinal, spawnOptions);
+          vpnProcess = spawnOpenVpnProcess(openvpnCommand, openvpnArgsFinal, spawnOptions, {
+            connectionId,
+            workdir: path.dirname(runtimeConfigPath)
+          });
           vpnConnectionActive = true;
 
           currentOvpnPath = runtimeConfigPath;
@@ -4940,10 +4970,10 @@ async function connectAzureOpenVpn(requestedProfileId = null) {
     // bloquear o próprio handshake da reconexão.
     await disableKillSwitch().catch(() => {});
     try {
-      vpnProcess = spawn(openvpnCommand, openvpnArgsFinal, {
+      vpnProcess = spawnOpenVpnProcess(openvpnCommand, openvpnArgsFinal, {
         stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...process.env, SYSTEMD_ASK_PASSWORD: '' }
-      });
+      }, { connectionId, workdir: path.dirname(azureOvpnPath) });
     } catch (spawnError) {
       cleanup();
       rejectOnce(new Error(`Falha ao iniciar OpenVPN: ${spawnError.message}`));
@@ -5470,8 +5500,15 @@ async function killVPNConnection(options = {}) {
         console.log('⚠️ [KILL-1] OpenVPN direto ainda vivo após 8s; prosseguindo para PASSO 2');
       }
     } else if (bluepexPid && process.platform === 'win32') {
-      console.log(`🔌 [KILL-1] PASSO 1 (Windows): taskkill /PID ${bluepexPid} /T`);
-      await execCommand(`taskkill /PID ${bluepexPid} /T`);
+      if (vpnProcess?.mode === 'interactive_service' && !vpnProcess.killed) {
+        // Iniciado pelo serviço interativo: sem console, taskkill sem /F não encerra.
+        // Encerramento limpo pelo management; o serviço desfaz rotas ao fim do processo.
+        console.log(`🔌 [KILL-1] PASSO 1 (Windows/serviço): SIGTERM via management PID=${bluepexPid}`);
+        vpnProcess.kill('SIGTERM');
+      } else {
+        console.log(`🔌 [KILL-1] PASSO 1 (Windows): taskkill /PID ${bluepexPid} /T`);
+        await execCommand(`taskkill /PID ${bluepexPid} /T`);
+      }
       await sleep(4000);
     }
 
