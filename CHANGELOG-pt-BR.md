@@ -51,6 +51,7 @@ Baseada no estado publicado da 0.1.9 (`2990aec`).
 - 03/12/2026: intervalo padrão de renovação do `short_id` passa de 8h para 7 dias quando não configurado em Avançado, enquanto a queda observada na renovação periódica é investigada; o valor configurado manualmente continua valendo
 - 11/12/2026: Windows sem administrador passa a conectar pelo serviço interativo do OpenVPN (`OpenVPNServiceInteractive`), que aplica rotas, IP e gateway em nome do usuário e os remove ao desconectar; antes o túnel subia sem rotas. A saída do OpenVPN é lida do `--log` e a desconexão é feita pelo management (encerramento limpo). O instalador configura `ovpn_admin_group` do OpenVPN como `BUILTIN\Usuários` (resolvido pelo SID, independe do idioma) e reinicia o serviço, para que usuários padrão possam usar o serviço. Com administrador nada muda
 - 02/12/2026: validado no Windows 10 (VM) derrubando o link de rede: queda curta recuperou sozinha; queda longa reconectou pelo app sem novo login
+- 14/12/2026: “Conexão restabelecida.” passa a ser apresentada como sucesso em verde por cinco segundos e some automaticamente; um temporizador antigo não oculta mensagens novas. Validado no Windows 10 após interrupção de rede, com OpenVPN e rotas ativos após a recuperação
 
 ### 📦 Publicação
 
@@ -64,6 +65,11 @@ Baseada no estado publicado da 0.1.9 (`2990aec`).
   - `bluepex-vpn-0.2.0-alpha.AppImage` — `5edf40a1aae5526be499c2431ca71d983d7a957d2b52d8c66ba48c503dd041cb`
   - `bluepex-vpn_0.2.0-alpha_amd64.deb` — `9d46cefd4ce995e6a32d08e662d89e5832f07b9241c1a059620159c4849ff423`
   - `bluepex-vpn-0.2.0-alpha.x86_64.rpm` — `6e993e021c07f5c6caf57b0cc91c65be7bb54c533828bbd218232c22b5883202`
+- 14/12/2026: artefatos substituídos pelo build de `8bfe5a3` (Windows compilado na VM em 14/12/2026 14:44); publicação manual na aba Alpha, sem alterar `latest.yml` ou `latest-linux.yml`
+  - `BluePex.VPN.Setup.0.2.0-alpha.exe` — `70539a302090f60234fc7bf48a44c29a6befd73002b8c5c05c23c43e3496fb90`
+  - `bluepex-vpn-0.2.0-alpha.AppImage` — `7e1c0c677b3a9e14329ee24c507581318a5eb097cbf1cd22f7e8d66c22e580b8`
+  - `bluepex-vpn_0.2.0-alpha_amd64.deb` — `d0c0d45aa75021b7f4272d621c4a3ce520066d1bc471bdb363664e52a81f3083`
+  - `bluepex-vpn-0.2.0-alpha.x86_64.rpm` — `bfe17a5245786758114020705d7bfa159581b622ccebcde8c750a12972746536`
 
 ---
 
