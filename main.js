@@ -5108,7 +5108,7 @@ async function connectAzureOpenVpn(requestedProfileId = null) {
       clearAzureRestartTimer();
       logger.log('VPN', 'AZURE_RESTART_RECOVERED', { source });
       if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('vpn-status', 'Conexão restabelecida.');
+        mainWindow.webContents.send('vpn-status', { message: 'Conexão restabelecida.', type: 'success' });
       }
     };
 

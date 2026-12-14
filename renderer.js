@@ -88,8 +88,12 @@ function setUpdateDownloadState(state) {
 
 // Watcher para arquivo de logs
 
-ipcRenderer.on('vpn-status', (event, message) => {
-  showStatus(message, 'alert');
+ipcRenderer.on('vpn-status', (event, payload) => {
+  // Mensagens legadas em texto mantêm o comportamento de alerta.
+  // Eventos tipados permitem comunicar sucesso sem parecer falha.
+  const message = typeof payload === 'string' ? payload : payload?.message;
+  const type = payload?.type === 'success' ? 'success' : 'alert';
+  if (typeof message === 'string') showStatus(message, type);
 });
 
 ipcRenderer.on('vpn-log', (event, log) => {
@@ -1554,15 +1558,24 @@ function showConnectionElements() {
 
 // ============ UTILITÁRIOS ============
 
+let statusHideTimer = null;
+
 function showStatus(message, type = 'status') {
     if (!statusEl) return;
+
+    // Um aviso anterior não deve esconder um erro ou estado mais recente.
+    if (statusHideTimer !== null) {
+        clearTimeout(statusHideTimer);
+        statusHideTimer = null;
+    }
 
     statusEl.textContent = message;
     statusEl.className = `status ${type}`;
     statusEl.style.display = 'block';
 
     if (type === 'success') {
-        setTimeout(() => {
+        statusHideTimer = setTimeout(() => {
+            statusHideTimer = null;
             statusEl.style.display = 'none';
         }, 5000);
     }
