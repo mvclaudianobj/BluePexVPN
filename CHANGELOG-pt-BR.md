@@ -7,7 +7,9 @@ e este projeto adere ao [Versionamento Semântico](https://semver.org/lang/pt-BR
 
 ---
 
-## [0.2.0-alpha] - alpha
+## [0.2.0] - 15/12/2026 - beta
+
+Promoção da 0.2.0-alpha validada em cliente (código do `8bfe5a3`, sem alterações funcionais) para beta, publicada no ciclo de atualização automática (`latest.yml` / `latest-linux.yml`).
 
 Baseada no estado publicado da 0.1.9 (`2990aec`).
 
